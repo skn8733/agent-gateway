@@ -1,5 +1,6 @@
 use std::convert::Infallible;
 use std::future::Future;
+use std::io;
 use std::net::SocketAddr;
 use std::pin::Pin;
 use std::sync::Arc;
@@ -15,12 +16,13 @@ use opentelemetry::global;
 use opentelemetry::propagation::Extractor;
 use rustls::ServerConnection;
 use rustls_pki_types::CertificateDer;
-use tokio::io::copy_bidirectional;
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tracing::{Instrument, error, info, warn};
 use tracing_opentelemetry::OpenTelemetrySpanExt;
 
 use crate::policy::{self, PolicyDecision, PolicyEngine, RequestContext};
+use crate::rate_limit::IdentityRateLimiter;
 
 type ProxyBody = BoxBody<Bytes, Infallible>;
 
@@ -43,6 +45,7 @@ fn extract_trace_context(headers: &HeaderMap) -> opentelemetry::Context {
 #[derive(Clone)]
 pub struct ProxyService {
     policy_engine: Arc<dyn PolicyEngine>,
+    rate_limiter: Option<Arc<IdentityRateLimiter>>,
     peer_certs: Vec<CertificateDer<'static>>,
     source_peer_addr: SocketAddr,
 }
@@ -50,11 +53,13 @@ pub struct ProxyService {
 impl ProxyService {
     fn new(
         policy_engine: Arc<dyn PolicyEngine>,
+        rate_limiter: Option<Arc<IdentityRateLimiter>>,
         peer_certs: Vec<CertificateDer<'static>>,
         source_peer_addr: SocketAddr,
     ) -> Self {
         Self {
             policy_engine,
+            rate_limiter,
             peer_certs,
             source_peer_addr,
         }
@@ -129,6 +134,7 @@ impl ProxyService {
             spawn_tunnel(
                 on_upgrade,
                 upstream,
+                self.rate_limiter.clone(),
                 source_identity,
                 self.source_peer_addr,
                 dest.authority,
@@ -154,11 +160,18 @@ impl Service<Request<Incoming>> for ProxyService {
 
 pub struct MakeProxyService {
     policy_engine: Arc<dyn PolicyEngine>,
+    rate_limiter: Option<Arc<IdentityRateLimiter>>,
 }
 
 impl MakeProxyService {
-    pub fn new(policy_engine: Arc<dyn PolicyEngine>) -> Self {
-        Self { policy_engine }
+    pub fn new(
+        policy_engine: Arc<dyn PolicyEngine>,
+        rate_limiter: Option<Arc<IdentityRateLimiter>>,
+    ) -> Self {
+        Self {
+            policy_engine,
+            rate_limiter,
+        }
     }
 
     #[must_use]
@@ -167,7 +180,12 @@ impl MakeProxyService {
         peer_certs: Vec<CertificateDer<'static>>,
         source_peer_addr: SocketAddr,
     ) -> ProxyService {
-        ProxyService::new(self.policy_engine.clone(), peer_certs, source_peer_addr)
+        ProxyService::new(
+            self.policy_engine.clone(),
+            self.rate_limiter.clone(),
+            peer_certs,
+            source_peer_addr,
+        )
     }
 }
 
@@ -207,6 +225,7 @@ fn log_denial(
 fn spawn_tunnel(
     on_upgrade: hyper::upgrade::OnUpgrade,
     mut upstream: TcpStream,
+    rate_limiter: Option<Arc<IdentityRateLimiter>>,
     source_identity: String,
     source_peer_addr: SocketAddr,
     dest_authority: String,
@@ -228,9 +247,27 @@ fn spawn_tunnel(
                 }
             };
 
-            let mut downstream = hyper_util::rt::TokioIo::new(upgraded);
+            let downstream = hyper_util::rt::TokioIo::new(upgraded);
+            let identity = source_identity.clone();
+            let limiter_up = rate_limiter.clone();
+            let limiter_down = rate_limiter.clone();
+            let (mut downstream_reader, mut downstream_writer) = tokio::io::split(downstream);
+            let (mut upstream_reader, mut upstream_writer) = upstream.split();
 
-            match copy_bidirectional(&mut downstream, &mut upstream).await {
+            let upstream_copy = copy_with_identity_limit(
+                &mut downstream_reader,
+                &mut upstream_writer,
+                limiter_up,
+                &identity,
+            );
+            let downstream_copy = copy_with_identity_limit(
+                &mut upstream_reader,
+                &mut downstream_writer,
+                limiter_down,
+                &identity,
+            );
+
+            match tokio::try_join!(upstream_copy, downstream_copy) {
                 Ok((up, down)) => {
                     info!(
                         source_identity = %source_identity,
@@ -254,6 +291,35 @@ fn spawn_tunnel(
         }
         .instrument(tunnel_span),
     );
+}
+
+async fn copy_with_identity_limit<R, W>(
+    reader: &mut R,
+    writer: &mut W,
+    rate_limiter: Option<Arc<IdentityRateLimiter>>,
+    source_identity: &str,
+) -> io::Result<u64>
+where
+    R: AsyncRead + Unpin,
+    W: AsyncWrite + Unpin,
+{
+    let mut transferred = 0_u64;
+    let mut buffer = [0_u8; 16 * 1024];
+
+    loop {
+        let bytes_read = reader.read(&mut buffer).await?;
+        if bytes_read == 0 {
+            writer.shutdown().await?;
+            return Ok(transferred);
+        }
+
+        if let Some(limiter) = &rate_limiter {
+            limiter.consume(source_identity, bytes_read).await;
+        }
+
+        writer.write_all(&buffer[..bytes_read]).await?;
+        transferred += bytes_read as u64;
+    }
 }
 
 fn response(status: StatusCode, message: &str) -> Response<ProxyBody> {

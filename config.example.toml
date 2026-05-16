@@ -16,3 +16,9 @@ max_connections = 5
 connect_timeout_ms = 5000
 pool_acquire_timeout_ms = 1000
 query_timeout_ms = 500
+
+[rate_limit]
+# Per-identity bandwidth limit across all active tunnels for that identity.
+identity_bytes_per_second = 1048576
+# Optional burst budget in bytes. Defaults to identity_bytes_per_second.
+# identity_burst_bytes = 1048576

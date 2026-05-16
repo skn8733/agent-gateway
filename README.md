@@ -45,6 +45,13 @@ Copy `config.example.toml` to `config.toml` and edit it. Key sections:
 | `log_level` | yes | `tracing` filter (e.g. `info`, `debug`, `agent_gateway=debug`) |
 | `otlp_endpoint` | no | OTLP gRPC endpoint for distributed tracing |
 
+**`[rate_limit]`** -- Optional per-identity tunnel bandwidth limiting.
+
+| Field | Required | Description |
+|---|---|---|
+| `identity_bytes_per_second` | yes (if section exists) | Maximum bytes/sec for a single identity across all active tunnels and both directions. |
+| `identity_burst_bytes` | no | Initial/maximum token bucket size for short bursts. Defaults to `identity_bytes_per_second`. |
+
 Set `AGENT_GATEWAY_LOG_STDOUT=false` to disable stdout/stderr formatting while
 leaving OTLP export enabled.
 
@@ -127,6 +134,17 @@ Clients must:
 | `403` | Policy denied the connection |
 | `405` | Non-CONNECT method used |
 | `502` | Could not reach the destination |
+
+## Per-Identity Rate Limiting
+
+When `[rate_limit]` is configured, the gateway applies an in-memory token bucket
+per authenticated identity string (the UTF8String certificate extension already
+used by policy). The budget is shared by all tunnels for that identity, and data
+in both directions (`agent -> destination` and `destination -> agent`) consumes
+the same bucket.
+
+If an identity exhausts its token budget, the gateway applies backpressure by
+delaying forwarding until tokens refill; it does not proactively drop the tunnel.
 
 ### Client certificate extension
 

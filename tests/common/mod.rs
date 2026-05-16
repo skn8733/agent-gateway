@@ -711,7 +711,7 @@ pub async fn start_proxy(
 
     let tls_acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(server_config));
 
-    let make_service = Arc::new(MakeProxyService::new(policy_engine));
+    let make_service = Arc::new(MakeProxyService::new(policy_engine, None));
 
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();

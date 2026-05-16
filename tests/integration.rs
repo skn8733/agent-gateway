@@ -528,6 +528,56 @@ database_url = "postgres://example.invalid/agent_gateway"
     );
 }
 
+#[test]
+fn config_accepts_rate_limit_section() {
+    let toml = r#"
+[server]
+listen_addr = "0.0.0.0:8443"
+tls_cert_path = "c.pem"
+tls_key_path = "k.pem"
+
+[observability]
+log_level = "info"
+
+[policy]
+client_ext_oid = "1.3.6.1.4.1.57264.1.1"
+database_url = "postgres://example.invalid/agent_gateway"
+
+[rate_limit]
+identity_bytes_per_second = 1048576
+"#;
+    let tmpdir = std::env::temp_dir().join("agent_gw_test_config");
+    std::fs::create_dir_all(&tmpdir).ok();
+    let path = tmpdir.join("accept_rate_limit.toml");
+    std::fs::write(&path, toml).unwrap();
+    assert!(agent_gateway::config::Config::load(&path).is_ok());
+}
+
+#[test]
+fn config_rejects_zero_rate_limit() {
+    let toml = r#"
+[server]
+listen_addr = "0.0.0.0:8443"
+tls_cert_path = "c.pem"
+tls_key_path = "k.pem"
+
+[observability]
+log_level = "info"
+
+[policy]
+client_ext_oid = "1.3.6.1.4.1.57264.1.1"
+database_url = "postgres://example.invalid/agent_gateway"
+
+[rate_limit]
+identity_bytes_per_second = 0
+"#;
+    let tmpdir = std::env::temp_dir().join("agent_gw_test_config");
+    std::fs::create_dir_all(&tmpdir).ok();
+    let path = tmpdir.join("reject_zero_rate_limit.toml");
+    std::fs::write(&path, toml).unwrap();
+    assert!(agent_gateway::config::Config::load(&path).is_err());
+}
+
 #[tokio::test]
 async fn proxy_dest_ipv6_matches_policy() {
     let subject = unique_test_identity("agent-alpha");
