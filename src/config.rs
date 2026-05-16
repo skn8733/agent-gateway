@@ -11,6 +11,7 @@ pub struct Config {
     pub server: ServerConfig,
     pub observability: ObservabilityConfig,
     pub policy: PolicyConfig,
+    pub rate_limit: Option<RateLimitConfig>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -40,6 +41,13 @@ pub struct PolicyConfig {
     pub query_timeout_ms: Option<u64>,
 }
 
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RateLimitConfig {
+    pub identity_bytes_per_second: u64,
+    pub identity_burst_bytes: Option<u64>,
+}
+
 impl Config {
     /// Load, parse, and validate a TOML config file.
     ///
@@ -62,6 +70,9 @@ impl Config {
 
         policy::parse_client_ext_oid(&self.policy.client_ext_oid)?;
         self.policy.validate()?;
+        if let Some(rate_limit) = &self.rate_limit {
+            rate_limit.validate()?;
+        }
         Ok(())
     }
 }
@@ -151,6 +162,26 @@ impl PolicyConfig {
             }
         }
 
+        Ok(())
+    }
+}
+
+impl RateLimitConfig {
+    #[must_use]
+    pub fn identity_burst_bytes(&self) -> u64 {
+        self.identity_burst_bytes
+            .unwrap_or(self.identity_bytes_per_second)
+    }
+
+    fn validate(&self) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            self.identity_bytes_per_second > 0,
+            "rate_limit.identity_bytes_per_second must be greater than zero"
+        );
+        anyhow::ensure!(
+            self.identity_burst_bytes() > 0,
+            "rate_limit.identity_burst_bytes must be greater than zero"
+        );
         Ok(())
     }
 }
